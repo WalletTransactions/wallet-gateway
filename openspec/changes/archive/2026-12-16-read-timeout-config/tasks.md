@@ -8,8 +8,8 @@
 ## 2. Проверка
 
 - [x] 2.1 Сборка в контейнере; `abc` и `0` дают ошибку старта, корректные значения — старт
-- [ ] 2.2 CI PR (Docker Hub не отдавал токен на момент PR), выкат на test и Pi
+- [x] 2.2 CI PR #31 зелёный, rc v1.1.0-rc.1 на test; Pi 1: `WALLET_READ_TIMEOUT_SEC=60`, `WALLET_REPORT_READ_TIMEOUT_SEC=300`
 
 ## 3. Закрытие
 
-- [ ] 3.1 Change архивирован, требование синхронизировано в `openspec/specs/request-routing`
+- [x] 3.1 Change архивирован, требование синхронизировано в `openspec/specs/request-routing`
