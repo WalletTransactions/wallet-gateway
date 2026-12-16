@@ -138,7 +138,6 @@ bool starts_with(const std::string& path, const char* prefix) {
     return path.rfind(prefix, 0) == 0;
 }
 
-constexpr int kDefaultReadTimeoutSec = 30;
 
 struct RouteTarget {
     std::string upstream;
@@ -156,7 +155,8 @@ struct RouteTarget {
     std::string audience;
     // Сколько ждать ответа апстрима, с (см. «Недоступный апстрим» в спеке
     // request-routing). Свой — только у /api/docs/* (docs-read-timeout).
-    int read_timeout_sec = kDefaultReadTimeoutSec;
+    // 0 — общий таймаут (WALLET_READ_TIMEOUT_SEC), см. find_route.
+    int read_timeout_sec = 0;
 };
 
 // Порядок важен — первый подходящий префикс побеждает. /auth/* и /admin/*
@@ -182,12 +182,21 @@ struct RouteTarget {
 // самое чуть раньше, до похода в сеть до бекенда). Раньше /api/* вёл на
 // auth-сервис (там же временно жил CRUD кошельков) — теперь на wallet-api,
 // отдельный сервис со своей БД (см. его README).
+RouteTarget find_route_raw(const AppState& state, const std::string& path);
+
 RouteTarget find_route(const AppState& state, const std::string& path) {
+    RouteTarget t = find_route_raw(state, path);
+    if (t.read_timeout_sec <= 0) t.read_timeout_sec = state.read_timeout_sec;
+    return t;
+}
+
+RouteTarget find_route_raw(const AppState& state, const std::string& path) {
     // /api/reports/* — ДО общего /api/* ниже: CQRS-lite query-сервис,
     // вынесенный из wallet-api (см. app_state.hpp) — тот же грубый JWT-гейт,
     // сам wallet-report разбирается дальше (резолв леджера пользователя).
     if (starts_with(path, "/api/reports/")) {
-        return {state.wallet_report_api_url, true, "proxy /api/reports/*", "wallet-report"};
+        return {state.wallet_report_api_url, true, "proxy /api/reports/*", "wallet-report",
+                state.report_read_timeout_sec};
     }
     // /api/ai/* — тоже ДО общего /api/*: LLM-функции (wallet-ai, см.
     // org/docs/TODO_wallet_ai.md). scope ai:use проверяет сам wallet-ai.
@@ -647,6 +656,33 @@ int main() {
     // Необязательный (change docs-route, D1): пусто — /api/docs/* отвечает
     // 404 «gateway: docs не подключён», остальные маршруты как обычно.
     state.wallet_docs_url = strip_trailing_slash(env_or("WALLET_DOCS_URL", ""));
+    // Необязательные: общий таймаут чтения ответа апстрима (WALLET_READ_TIMEOUT_SEC, по
+    // умолчанию 30 с) и отдельный для /api/reports/* (WALLET_REPORT_READ_TIMEOUT_SEC, по
+    // умолчанию равен общему). Общий касается и /sync/push, и /api/*: на медленном хосте
+    // (Raspberry Pi 1) тяжёлый отчёт или пачка push не укладываются в 30 с (wallet-api#71).
+    {
+        auto parse_sec = [](const char* name, int& out) -> bool {
+            std::string raw = env_or(name, "");
+            if (raw.empty()) return true;
+            int v = 0;
+            try {
+                std::size_t used = 0;
+                v = std::stoi(raw, &used);
+                if (used != raw.size()) v = 0;
+            } catch (const std::exception&) {
+                v = 0;
+            }
+            if (v <= 0) {
+                applog::error(std::string(name) + " must be a positive integer, got '" + raw + "' (см. README.md)");
+                return false;
+            }
+            out = v;
+            return true;
+        };
+        if (!parse_sec("WALLET_READ_TIMEOUT_SEC", state.read_timeout_sec)) return 1;
+        state.report_read_timeout_sec = state.read_timeout_sec;
+        if (!parse_sec("WALLET_REPORT_READ_TIMEOUT_SEC", state.report_read_timeout_sec)) return 1;
+    }
     // Необязательный (change docs-read-timeout): целое число секунд > 0,
     // иначе — ошибка старта, как у обязательных адресов: молча подставленное
     // умолчание вместо опечатки нашлось бы только по 502 у пользователей.

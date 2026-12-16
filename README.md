@@ -223,6 +223,12 @@ cp .env.example .env
   длиннее `LLM_TIMEOUT_MS` wallet-docs (120 с по умолчанию): тогда долгая LLM
   даёт клиенту `503 llm_unavailable` wallet-docs, а не `502` гейтвея. Не целое
   положительное число — ошибка старта и код `1`.
+- `WALLET_READ_TIMEOUT_SEC` — сколько ждать ответа апстрима, в секундах (по умолчанию `30`).
+  Касается всех маршрутов с проксированием, кроме `/api/docs/*` (у него свой), в том числе
+  `POST /sync/push` и `/api/*`. Не целое положительное число — ошибка старта и код `1`.
+- `WALLET_REPORT_READ_TIMEOUT_SEC` — то же только для `/api/reports/*` (по умолчанию равен
+  `WALLET_READ_TIMEOUT_SEC`). Нужен, когда отчёты считаются дольше остальных, например на
+  Raspberry Pi 1 (wallet-api#71).
 - `GATEWAY_STREAMS_MAX` — сколько потоков `text/event-stream` держать
   одновременно (по умолчанию `50`, change `proxy-sse-stream`). Поток — `GET`
   с `Accept: text/event-stream`, на который апстрим ответил 2xx
