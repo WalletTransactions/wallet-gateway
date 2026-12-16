@@ -48,6 +48,10 @@ struct AppState {
     // общих 30 с не хватает. Должен быть длиннее LLM_TIMEOUT_MS wallet-docs,
     // чтобы клиент получил его 503 llm_unavailable, а не наш 502.
     int docs_read_timeout_sec = 130;
+    // Общий таймаут чтения ответа апстрима, с (WALLET_READ_TIMEOUT_SEC) и отдельный для
+    // /api/reports/* (WALLET_REPORT_READ_TIMEOUT_SEC, по умолчанию как общий).
+    int read_timeout_sec = 30;
+    int report_read_timeout_sec = 30;
 
     // Куда роутить /api/mcp/* — MCP-сервер для LLM-клиентов (wallet-mcp).
     // Тоже ДО общего /api/* в find_route, и единственный префикс внутри
