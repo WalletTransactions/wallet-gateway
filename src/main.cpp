@@ -16,8 +16,12 @@
 // в pre_routing_handler — см. комментарий у handle_proxy почему.
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -410,6 +414,96 @@ httplib::Headers upstream_request_headers(const httplib::Request& req) {
     return headers;
 }
 
+// Отмена запроса к апстриму, когда клиент ушёл (change cancel-upstream-on-client-gone,
+// wallet-gateway#33). Пока proxy_request блокирован на чтении ответа апстрима, поток обработчика
+// не видит, что клиент закрыл своё соединение, и апстрим досчитывает тяжёлый отчёт до таймаута
+// чтения. Один общий фоновый поток (не по потоку на запрос) раз в kClientGoneProbeMs смотрит
+// req.is_connection_closed() у всех ожидающих запросов и у ушедших клиентов останавливает
+// клиент апстрима (httplib::Client::stop — единственная потокобезопасная остановка запроса из
+// другого потока: shutdown сокета). Апстрим видит обрыв и отменяет работу (wallet-report →
+// db_query_cancelled, 499).
+constexpr std::chrono::milliseconds kClientGoneProbeMs{150};
+
+class ClientGoneWatcher {
+public:
+    // Один ожидающий запрос. upstream выставляется, когда клиент апстрима выбран (у пула — внутри
+    // вызова), и сбрасывается до его возврата в пул: наблюдатель не должен трогать клиента, которого
+    // уже вернули или удалили.
+    struct Entry {
+        std::function<bool()> client_closed;
+        httplib::Client* upstream = nullptr; // под mu_
+        std::atomic<bool> aborted{false};
+    };
+
+    static ClientGoneWatcher& instance() {
+        static ClientGoneWatcher* w = new ClientGoneWatcher(); // живёт до выхода процесса
+        return *w;
+    }
+
+    void add(Entry* e) {
+        std::lock_guard<std::mutex> lock(mu_);
+        entries_.push_back(e);
+        if (!started_) {
+            started_ = true;
+            std::thread([this] { run(); }).detach();
+        }
+    }
+
+    // После возврата наблюдатель e не трогает.
+    void remove(Entry* e) {
+        std::lock_guard<std::mutex> lock(mu_);
+        entries_.erase(std::remove(entries_.begin(), entries_.end(), e), entries_.end());
+    }
+
+    void attach(Entry* e, httplib::Client* c) {
+        std::lock_guard<std::mutex> lock(mu_);
+        e->upstream = c;
+    }
+
+private:
+    void run() {
+        for (;;) {
+            std::this_thread::sleep_for(kClientGoneProbeMs);
+            std::lock_guard<std::mutex> lock(mu_);
+            for (Entry* e : entries_) {
+                if (!e->client_closed || !e->client_closed()) continue;
+                e->aborted = true;
+                // Каждый тик, пока запись жива: stop() до начала send() ничего не обрывает (сокета
+                // ещё нет), а флаг aborted перехватывает повтор пула; здесь — ушедший посреди ожидания.
+                if (e->upstream) e->upstream->stop();
+            }
+        }
+    }
+
+    std::mutex mu_;
+    std::vector<Entry*> entries_;
+    bool started_ = false;
+};
+
+// Регистрация запроса у наблюдателя на время вызова апстрима.
+struct ClientGoneGuard {
+    ClientGoneWatcher::Entry entry;
+    explicit ClientGoneGuard(const httplib::Request& req) {
+        entry.client_closed = req.is_connection_closed;
+        ClientGoneWatcher::instance().add(&entry);
+    }
+    ~ClientGoneGuard() { ClientGoneWatcher::instance().remove(&entry); }
+    ClientGoneGuard(const ClientGoneGuard&) = delete;
+    ClientGoneGuard& operator=(const ClientGoneGuard&) = delete;
+
+    // Вызов апстрима на клиенте c: до начала — отмена, если клиент уже ушёл (повтор пула на свежем
+    // соединении тоже сюда попадает); на время вызова наблюдатель знает клиента.
+    httplib::Result send(httplib::Client& c, const httplib::Request& out) {
+        if (entry.aborted) return httplib::Result{nullptr, httplib::Error::Canceled};
+        ClientGoneWatcher::instance().attach(&entry, &c);
+        struct Detach {
+            ClientGoneGuard& g;
+            ~Detach() { ClientGoneWatcher::instance().attach(&g.entry, nullptr); }
+        } detach{*this};
+        return c.send(out);
+    }
+};
+
 bool proxy_request(const std::string& upstream, int read_timeout_sec, const httplib::Request& req,
                     httplib::Response& res) {
     httplib::Request out;
@@ -418,12 +512,13 @@ bool proxy_request(const std::string& upstream, int read_timeout_sec, const http
     out.body = req.body;
     out.headers = upstream_request_headers(req);
 
+    ClientGoneGuard watch(req);
     httplib::Response upstream_res;
     httplib::Error err = httplib::Error::Success;
     bool sent = false;
     if (auto* pool = upstream_tls::pool_for(upstream, read_timeout_sec)) {
         // mTLS: постоянные соединения из пула, один повтор на свежем при обрыве простоя (D6).
-        auto result = pool->call([&out](httplib::Client& c) { return c.send(out); });
+        auto result = pool->call([&](httplib::Client& c) { return watch.send(c, out); });
         if (result) {
             upstream_res = std::move(*result);
             sent = true;
@@ -434,7 +529,20 @@ bool proxy_request(const std::string& upstream, int read_timeout_sec, const http
         httplib::Client cli(upstream);
         cli.set_connection_timeout(10, 0);
         cli.set_read_timeout(read_timeout_sec, 0);
-        sent = cli.send(out, upstream_res, err);
+        auto result = watch.send(cli, out);
+        if (result) {
+            upstream_res = std::move(*result);
+            sent = true;
+        } else {
+            err = result.error();
+        }
+    }
+    if (!sent && watch.entry.aborted) {
+        // Клиент ушёл — отвечать некому. 499 (как у wallet-report): не 502, чтобы уход клиента не
+        // считался отказом апстрима в метриках и логах.
+        applog::info("клиент ушёл, запрос к апстриму " + upstream + " прерван: " + req.method + " " + req.path);
+        res.status = 499;
+        return true;
     }
     if (!sent) {
         applog::error("upstream " + upstream + " недоступен (" + httplib::to_string(err) +
