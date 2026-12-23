@@ -161,6 +161,10 @@ struct RouteTarget {
     // request-routing). Свой — только у /api/docs/* (docs-read-timeout).
     // 0 — общий таймаут (WALLET_READ_TIMEOUT_SEC), см. find_route.
     int read_timeout_sec = 0;
+    // Пускать ли потоком ответ на POST (proxy-post-sse-stream). Не для всех маршрутов:
+    // MCP-клиенты шлют тот же Accept, а их вызовам нужны отмена при уходе клиента и пул
+    // соединений из proxy_request.
+    bool stream_post = false;
 };
 
 // Порядок важен — первый подходящий префикс побеждает. /auth/* и /admin/*
@@ -212,7 +216,8 @@ RouteTarget find_route_raw(const AppState& state, const std::string& path) {
     // Свой таймаут чтения: ответ LLM на /ask бывает дольше общих 30 с
     // (docs-read-timeout).
     if (starts_with(path, "/api/docs/")) {
-        return {state.wallet_docs_url, true, "proxy /api/docs/*", "wallet-docs", state.docs_read_timeout_sec};
+        return {state.wallet_docs_url, true, "proxy /api/docs/*", "wallet-docs", state.docs_read_timeout_sec,
+                /*stream_post=*/true};
     }
     // /api/mcp/* — ДО общего /api/* и БЕЗ гейта (require_jwt = false, aud
     // пуст), см. комментарий над find_route. /api/mcp без слеша сюда не
@@ -559,11 +564,12 @@ bool proxy_request(const std::string& upstream, int read_timeout_sec, const http
     return true;
 }
 
-// Клиент просит поток событий: GET с Accept, содержащим text/event-stream
-// (EventSource и fetch с этим заголовком). Сам по себе ничего не решает —
+// Клиент просит поток событий: GET (на маршрутах со stream_post — и POST) с Accept,
+// содержащим text/event-stream (EventSource и fetch с этим заголовком). Сам по себе ничего не решает —
 // потоком ответ становится, только если апстрим тоже ответил event-stream.
-bool wants_event_stream(const httplib::Request& req) {
-    return req.method == "GET" && lowercase(req.get_header_value("Accept")).find("text/event-stream") != std::string::npos;
+bool wants_event_stream(const httplib::Request& req, bool stream_post) {
+    return (req.method == "GET" || (stream_post && req.method == "POST")) &&
+           lowercase(req.get_header_value("Accept")).find("text/event-stream") != std::string::npos;
 }
 
 bool is_event_stream_response(const httplib::Response& r) {
@@ -602,7 +608,7 @@ bool proxy_stream(AppState& state, const std::string& upstream, int read_timeout
     cli->set_connection_timeout(10, 0);
     cli->set_read_timeout(read_timeout_sec, 0); // между кусками, не на весь поток
     auto handle = std::make_shared<httplib::ClientImpl::StreamHandle>(
-        cli->open_stream("GET", req.target, {}, upstream_request_headers(req)));
+        cli->open_stream(req.method, req.target, {}, upstream_request_headers(req), req.body));
     if (!handle->is_valid()) {
         applog::error("upstream " + upstream + " недоступен (" + httplib::to_string(handle->error) + ") для " +
                       req.method + " " + req.path);
@@ -721,8 +727,9 @@ httplib::Server::HandlerResponse handle_pre_routing(AppState& state, const httpl
 // google-auth — раньше этот путь не проверялся, страница была на :8080).
 void handle_proxy(AppState& state, const httplib::Request& req, httplib::Response& res) {
     RouteTarget route = find_route(state, req.path);
-    const bool ok = wants_event_stream(req) ? proxy_stream(state, route.upstream, route.read_timeout_sec, req, res)
-                                            : proxy_request(route.upstream, route.read_timeout_sec, req, res);
+    const bool ok = wants_event_stream(req, route.stream_post)
+                        ? proxy_stream(state, route.upstream, route.read_timeout_sec, req, res)
+                        : proxy_request(route.upstream, route.read_timeout_sec, req, res);
     if (!ok) {
         res.status = 502;
         res.set_content("gateway: сервис недоступен", "text/plain; charset=utf-8");
