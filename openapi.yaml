@@ -281,7 +281,7 @@ paths:
         Необязательный апстрим `WALLET_DOCS_URL`. Не задан — `404` с телом
         `gateway: docs не подключён` до проверки токена; задан, но сервис
         остановлен — `502`. `/api/docs` без завершающего `/` сюда НЕ попадает.
-    post: {<<: *gatedProxy, tags: [gated-proxy], summary: "Проксируется на wallet-docs /api/docs/... (POST /api/docs/ask)"}
+    post: {<<: *gatedProxy, tags: [gated-proxy], summary: "Проксируется на wallet-docs /api/docs/... (POST /api/docs/ask). С Accept: text/event-stream ответ-поток идёт кусками без буфера, предел общий — GATEWAY_STREAMS_MAX, сверх — 503"}
 
   /api/mcp/{proxyPath}:
     parameters:

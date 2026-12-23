@@ -231,9 +231,11 @@ cp .env.example .env
   Raspberry Pi 1 (wallet-api#71).
 - `GATEWAY_STREAMS_MAX` — сколько потоков `text/event-stream` держать
   одновременно (по умолчанию `50`, change `proxy-sse-stream`). Поток — `GET`
+  (на `/api/docs/*` и `POST`, change `proxy-post-sse-stream`)
   с `Accept: text/event-stream`, на который апстрим ответил 2xx
-  `text/event-stream` (например, `GET /api/ai/jobs/{id}/events` wallet-ai):
-  тело идёт клиенту кусками без буфера и сжатия, таймаут чтения (30 с) —
+  `text/event-stream` (например, `GET /api/ai/jobs/{id}/events` wallet-ai,
+  `POST /api/docs/ask` wallet-docs):
+  тело идёт клиенту кусками без буфера и сжатия, таймаут чтения маршрута —
   между кусками, пульс апстрима `: ping` держит соединение. Любой другой ответ
   на такой запрос (404, 429, JSON) проксируется целиком. Сверх предела — `503
   gateway: слишком много потоков`; пул потоков сервера растёт на предел. JWT
